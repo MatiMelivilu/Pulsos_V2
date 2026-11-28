@@ -62,9 +62,11 @@ with POS("/dev/ttyACM0", on_message=print) as pos:
         print("Aprobada" if result["ResponseCode"] == 0 else "Rechazada", result)
 ```
 
-La protección `needs_reconciliation` vive en memoria: después de un reinicio,
-la aplicación debe recuperar intentos pendientes de su base de datos ANTES de
-permitir nuevas ventas. `last_voucher()` no desbloquea ventas automáticamente.
+La protección `needs_reconciliation` vive en memoria, por sesión serial.
+La aplicación conserva los intentos inciertos en su base de datos para
+conciliarlos después de reconectar. `last_voucher()` no modifica esa protección.
+Un rechazo explícito por una transacción sin consolidar se informa mediante
+`SaleBlocked`, una subclase de `UncertainResult` que incluye la respuesta del POS.
 Los callbacks reciben mensajes intermedios y respuestas ajenas/tardías; no deben
 bloquear, lanzar errores ni iniciar comandos. Solo el retorno de `sale()` es su
 resultado final. Un checksum SHA-256 comprueba integridad; no autentica al emisor.

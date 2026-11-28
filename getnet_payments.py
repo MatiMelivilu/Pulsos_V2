@@ -6,12 +6,13 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import queue
+import re
 import sqlite3
 import threading
-import time
 
 from getnet_serial import POS, UncertainResult, new_ticket
-from getnet_serial.protocol import ProtocolError, unwrap
+from getnet_serial.client import SaleBlocked
+from getnet_serial.protocol import ProtocolError, unconsolidated_sale, unwrap
 
 
 OPEN_STATES = ('pending', 'uncertain', 'approved', 'dispensing', 'pulses_failed')
@@ -53,8 +54,6 @@ class PaymentJournal:
     def reserve(self, port, channel, amount, pulses):
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            if db.execute('SELECT 1 FROM payments WHERE state IN (?,?,?,?,?)', OPEN_STATES).fetchone():
-                raise RuntimeError('Hay un pago pendiente de revisión; no se envió otra venta.')
             for _ in range(10):
                 ticket = new_ticket()
                 if not db.execute('SELECT 1 FROM payments WHERE ticket=?', (ticket,)).fetchone():
@@ -93,27 +92,13 @@ class PaymentJournal:
                              (ticket, action)).fetchone()
             return dict(row) if row else None
 
-    def known_completed_voucher(self, payment, voucher):
-        """Identifica el comprobante de una venta anterior atendida en este POS."""
-        if not isinstance(voucher, dict) or voucher.get('Ticket') == payment['ticket']:
-            return False
-        if (type(voucher.get('FunctionCode')) is not int or voucher['FunctionCode'] != 100
-                or type(voucher.get('ResponseCode')) is not int or voucher['ResponseCode'] != 0):
-            return False
+    def recoverable(self, port, ticket):
         with self.connect() as db:
-            row = db.execute('''SELECT response,amount FROM payments
-                             WHERE ticket=? AND port=? AND state='completed' AND created<?''',
-                             (voucher.get('Ticket'), payment['port'], payment['created'])).fetchone()
-        if not row or not row[0]:
-            return False
-        original = json.loads(row[0])
-        if (type(voucher.get('Amount')) is not int or voucher['Amount'] != row[1]
-                or original.get('Amount') != row[1]
-                or type(voucher.get('OperationId')) is not int or voucher['OperationId'] <= 0):
-            return False
-        identity = ('Ticket', 'TerminalId', 'OperationId', 'AuthorizationCode', 'AccountingDate')
-        return all(voucher.get(key) not in (None, '') and voucher[key] == original.get(key)
-                   for key in identity)
+            db.row_factory = sqlite3.Row
+            row = db.execute('''SELECT * FROM payments WHERE port=? AND ticket=?
+                             AND state IN ('pending', 'uncertain', 'unresolved_released')''',
+                             (port, ticket)).fetchone()
+            return dict(row) if row else None
 
     def begin_recovery_action(self, ticket, action, request):
         # Persistir ANTES del comando; un reinicio no debe repetir una anulación.
@@ -135,7 +120,7 @@ class PaymentController:
 
     def __init__(self, port, baudrate, journal_path, deliver, *, on_selected=None,
                  events=None, pos_factory=POS, retry_interval=1, poll_interval=3,
-                 sale_timeout=120, print_on_pos=False, auto_recovery=True, recovery_interval=30):
+                 sale_timeout=120, print_on_pos=False, auto_recovery=True):
         self.port = port
         self.baudrate = baudrate
         self.journal = PaymentJournal(journal_path)
@@ -148,9 +133,7 @@ class PaymentController:
         self.sale_timeout = sale_timeout
         self.print_on_pos = print_on_pos
         self.auto_recovery = auto_recovery
-        self.recovery_interval = recovery_interval
-        self._next_recovery = 0
-        self._recovery_notice = None
+        self._recovery_ticket = None
         self._late_sale_response = None
         self.lock = threading.Lock()
         self.jobs = queue.Queue()
@@ -197,7 +180,7 @@ class PaymentController:
             raise ValueError('El monto debe ser un entero positivo en pesos CLP.')
         if type(pulses) is not int or pulses < 0:
             raise ValueError('La cantidad de pulsos debe ser un entero no negativo.')
-        return self.submit(('sale', channel, amount, pulses))
+        return self.submit(('sale', channel, amount, pulses), allow_blocked=True)
 
     def submit_command(self, command):
         if command not in ('poll', 'last', 'close'):
@@ -209,7 +192,7 @@ class PaymentController:
 
     def ready(self):
         with self.lock:
-            return self.connected and not self.busy and not self.blocked and not self.stop_event.is_set()
+            return self.connected and not self.busy and not self.stop_event.is_set()
 
     def submit(self, job, allow_blocked=False):
         with self.lock:
@@ -260,9 +243,9 @@ class PaymentController:
         # Recibir mensajes de progreso no habilita entradas ni entrega pulsos.
         if self._automatic_poll and message.get('FunctionCode') == 106:
             return
-        if (self.blocked and self.blocked.get('state') in ('pending', 'uncertain')
-                and message.get('FunctionCode') == 100
-                and message.get('Ticket') == self.blocked.get('ticket')):
+        if (self._recovery_ticket and message.get('FunctionCode') == 100
+                and message.get('Ticket') == self._recovery_ticket
+                and type(message.get('ResponseCode')) is int and not unconsolidated_sale(message)):
             self._late_sale_response = message
         self.log('Getnet respuesta: ' + json.dumps(message, ensure_ascii=False))
 
@@ -294,12 +277,6 @@ class PaymentController:
                     except Exception as exc:
                         self.disconnect(reason=str(exc))
                         self.stop_event.wait(self.retry_interval)
-                        continue
-                if (self.auto_recovery and self.blocked
-                        and self.blocked.get('state') in ('pending', 'uncertain')
-                        and time.monotonic() >= self._next_recovery):
-                    self.recover_payment()
-                    if self.pos is None:
                         continue
                 try:
                     job = self.jobs.get(timeout=self.poll_interval)
@@ -346,31 +323,36 @@ class PaymentController:
     def sell(self, channel, amount, pulses):
         self.on_selected(channel)
         ticket = self.journal.reserve(self.port, channel, amount, pulses)
-        with self.lock:
-            self.blocked = {'ticket': ticket, 'channel': channel, 'amount': amount, 'state': 'pending'}
         self.log(f'Venta Getnet CH{channel}: ${amount}, {pulses} pulsos, ticket {ticket}')
         try:
-            response = self.pos.sale(amount, ticket, print_on_pos=self.print_on_pos,
-                                     timeout=self.sale_timeout)
+            try:
+                response = self.pos.sale(amount, ticket, print_on_pos=self.print_on_pos,
+                                         timeout=self.sale_timeout)
+            except SaleBlocked as exc:
+                response = exc.response
+            if unconsolidated_sale(response):
+                self.journal.update(ticket, 'rejected', response, 'El POS rechazó iniciar la venta.')
+                self.log(f'Venta {ticket} rechazada por el POS: {response["ResponseMessage"]}')
+                if self.auto_recovery:
+                    self.recover_payment(response, ticket)
+                return
             if (type(response.get('FunctionCode')) is not int or response['FunctionCode'] != 100
                     or type(response.get('ResponseCode')) is not int):
                 raise UncertainResult('Respuesta no corresponde a una venta final.', response=response)
             if response.get('Ticket') not in (None, '', ticket):
                 raise UncertainResult('Ticket diferente al de la venta.', response=response)
             approved = response['ResponseCode'] == 0
-            if approved and (type(response.get('Amount')) is not int or response['Amount'] != amount):
-                raise UncertainResult('Monto diferente al de la venta.', response=response)
+            if approved and (type(response.get('Amount')) is not int or response['Amount'] != amount
+                             or response.get('Ticket') != ticket):
+                raise UncertainResult('La aprobación no confirma el monto y ticket de la venta.',
+                                      response=response)
         except Exception as exc:
             self.journal.update(ticket, 'uncertain', getattr(exc, 'response', None), str(exc))
-            with self.lock:
-                self.blocked = self.journal.pending()
-            self.log(f'Pago {ticket} sin resultado confirmado; intentando cancelar automáticamente al reconectar.')
+            self.log(f'Pago {ticket} sin resultado confirmado; queda registrado para conciliación.')
             raise
 
         if not approved:
             self.journal.update(ticket, 'rejected', response)
-            with self.lock:
-                self.blocked = None
             self.log(f'Pago rechazado/cancelado: {response.get("ResponseMessage", response["ResponseCode"])}')
             return
 
@@ -384,13 +366,9 @@ class PaymentController:
             self.deliver(channel, pulses)
         except Exception as exc:
             self.journal.update(ticket, 'pulses_failed', note=str(exc))
-            with self.lock:
-                self.blocked = self.journal.pending()
             self.log(f'Pago {ticket} aprobado; revisar entrega incompleta de pulsos: {exc}')
             return
         self.journal.update(ticket, 'completed')
-        with self.lock:
-            self.blocked = None
         self.log(f'Pago aprobado: CH{channel}, {pulses} pulsos entregados, ticket {ticket}')
 
     @staticmethod
@@ -399,7 +377,8 @@ class PaymentController:
             return False
         if (type(response.get('FunctionCode')) is not int or response['FunctionCode'] != 100
                 or type(response.get('ResponseCode')) is not int
-                or response.get('Ticket') != payment['ticket']):
+                or response.get('Ticket') != payment['ticket']
+                or unconsolidated_sale(response)):
             return False
         amount = response.get('Amount')
         if response['ResponseCode'] == 0:
@@ -414,32 +393,20 @@ class PaymentController:
                 and response.get('Ticket') == payment['ticket']
                 and type(response.get('Amount')) is int and response['Amount'] == payment['amount'])
 
-    def recovery_wait(self, text):
-        if text != self._recovery_notice:
-            self.log(text)
-            self._recovery_notice = text
-
     def resolve_recovery(self, payment, state, response):
         self.journal.update(payment['ticket'], state, response,
                             'Resultado confirmado durante la recuperación automática.')
-        with self.lock:
-            self.blocked = None
-        self.pos.confirm_reconciled()
-        self.log(f"Pago {payment['ticket']} cancelado/anulado confirmado. POS habilitado sin enviar pulsos.")
+        self.log(f"Pago {payment['ticket']} cancelado/anulado confirmado. Sin entrega de pulsos.")
 
     def void_recovered_sale(self, payment, sale):
         ticket = payment['ticket']
-        previous = self.journal.recovery_action(ticket, 'void')
-        if previous and previous['state'] == 'confirmed':
-            self.resolve_recovery(payment, 'voided', json.loads(previous['response']))
-            return
         operation_id = sale.get('OperationId')
         if type(operation_id) is not int or operation_id <= 0:
-            self.recovery_wait(f'Pago {ticket} cobrado sin OperationId válido; no se puede anular automáticamente.')
+            self.log(f'Pago {ticket} cobrado sin OperationId válido; no se puede anular automáticamente.')
             return
         request = {'Command': 102, 'OperationId': operation_id, 'PrintOnPos': False}
         if not self.journal.begin_recovery_action(ticket, 'void', request):
-            self.recovery_wait(f'Anulación {ticket} ya enviada sin confirmación; no se repite el comando.')
+            self.log(f'Anulación {ticket} ya enviada sin confirmación; no se repite el comando.')
             return
         self.log(f'Anulando automáticamente pago {ticket}, operación {operation_id}.')
         try:
@@ -458,7 +425,7 @@ class PaymentController:
         if confirmed:
             self.resolve_recovery(payment, 'voided', result)
         else:
-            self.recovery_wait(f'El POS no confirmó la anulación de {ticket}; se mantiene pendiente.')
+            self.log(f'El POS no confirmó la anulación de {ticket}; se mantiene pendiente.')
 
     def apply_recovery_evidence(self, payment, response):
         if self.matching_sale(response, payment):
@@ -472,93 +439,90 @@ class PaymentController:
             return True
         return False
 
-    def release_idle_terminal(self, payment, voucher):
-        action = self.journal.recovery_action(payment['ticket'], 'cancel')
-        if not action or not action['response']:
-            return False
-        cancellation = json.loads(action['response'])
-        if (type(cancellation.get('FunctionCode')) is not int or cancellation['FunctionCode'] != 116
-                or type(cancellation.get('ResponseCode')) is not int or cancellation['ResponseCode'] != 999
-                or 'no hay venta en curso' not in str(cancellation.get('ResponseMessage', '')).casefold()
-                or not self.journal.known_completed_voucher(payment, voucher)):
-            return False
-        # Política de disponibilidad de la expendedora: liberar el bloqueo operativo
-        # sin afirmar que el intento no fue cobrado. La incertidumbre queda persistida.
-        self.journal.update(payment['ticket'], 'unresolved_released', {
-            'Cancellation': cancellation, 'LastVoucher': voucher,
-        }, 'POS sin venta en curso y último comprobante de una venta anterior completada. '
-           'Bloqueo operativo liberado; resultado financiero todavía incierto, requiere conciliación.')
+    def recover_payment(self, refusal, sale_ticket):
+        """Run within the sale job, while the serial worker still owns the POS."""
         with self.lock:
-            self.blocked = None
-        self.log(f"Pago {payment['ticket']}: POS sin venta en curso y comprobante anterior verificado. "
-                 'Bloqueo operativo liberado SIN pulsos; pago conservado como incierto para conciliación.')
-        # Abrir una sesión limpia antes de habilitar otra selección. No se declara
-        # confirm_reconciled(), porque no se ha confirmado el resultado financiero.
-        self.disconnect()
-        return True
-
-    def recover_payment(self):
-        with self.lock:
-            if self.busy or self.stop_event.is_set():
-                return
-            self.busy = True
             self.recovering = True
         self.state()
-        self._next_recovery = time.monotonic() + self.recovery_interval
         try:
-            payment = self.journal.pending()
-            if not payment or payment['state'] not in ('pending', 'uncertain'):
+            tickets = {value for key in ('Ticket', 'TicketNumber')
+                       if isinstance(value := refusal.get(key), str) and value and value != sale_ticket}
+            if not tickets:
+                match = re.search(r'\bticket(?:\s*[:#=]\s*|\s+)([A-F0-9]{10})\b',
+                                  refusal['ResponseMessage'], re.IGNORECASE)
+                if match and match[1].upper() != sale_ticket:
+                    tickets.add(match[1].upper())
+            if len(tickets) > 1:
+                self.log('Getnet devolvió tickets contradictorios para la recuperación.')
                 return
-            if payment['port'] != self.port:
-                self.recovery_wait('Recuperación pendiente: conecta el mismo POS y puerto del intento original.')
+            ticket = next(iter(tickets), None)
+            operation = refusal.get('OperationId')
+            if type(operation) is not int or operation <= 0:
+                match = re.search(r'\b(?:operationid|operaci[oó]n)(?:\s*[:#=]\s*|\s+)([1-9][0-9]{0,18})\b',
+                                  refusal['ResponseMessage'], re.IGNORECASE)
+                operation = int(match[1]) if match else None
+            if ticket is None and operation is None:
+                self.log('El POS reportó una venta sin consolidar sin identificar el ticket o la operación.')
                 return
-            self.recovery_wait(f"Recuperando automáticamente pago {payment['ticket']}: consultando/cancelando en el POS.")
-            action = self.journal.recovery_action(payment['ticket'], 'void')
+
+            voucher = None
+            if operation is not None:
+                voucher = self.pos.last_voucher(timeout=15)
+                voucher_ticket = voucher.get('Ticket')
+                if (type(voucher.get('OperationId')) is not int or voucher['OperationId'] != operation
+                        or not isinstance(voucher_ticket, str) or not voucher_ticket
+                        or voucher_ticket == sale_ticket or ticket not in (None, voucher_ticket)):
+                    self.log(f'El comprobante del POS no confirma la operación pendiente {operation}.')
+                    return
+                ticket = voucher_ticket
+
+            payment = self.journal.recoverable(self.port, ticket)
+            if payment is None:
+                self.log(f'Ticket pendiente {ticket} indicado por el POS requiere revisión manual.')
+                return
+
+            self._recovery_ticket = ticket
+            action = self.journal.recovery_action(ticket, 'void')
             if action and action['state'] == 'confirmed':
                 self.resolve_recovery(payment, 'voided', json.loads(action['response']))
                 return
             if action:
-                # Tras una anulación sin respuesta, consultar antes de considerar
-                # evidencia vieja de aprobación. Nunca reenviar la anulación.
-                voucher = self.pos.last_voucher(timeout=15)
-                self.apply_recovery_evidence(payment, voucher)
-                return
-            if self.apply_recovery_evidence(payment, self._late_sale_response):
-                return
-            if self.journal.begin_recovery_action(payment['ticket'], 'cancel', {'Command': 116}):
-                self.log(f"Cancelando automáticamente operación pendiente {payment['ticket']} (Getnet 116).")
-                try:
-                    response = self.pos.cancel_sale(timeout=15)
-                    ok = (type(response.get('FunctionCode')) is int and response['FunctionCode'] == 116
-                          and type(response.get('ResponseCode')) is int and response['ResponseCode'] == 0)
-                    self.journal.finish_recovery_action(payment['ticket'], 'cancel',
-                                                         'confirmed' if ok else 'failed', response)
-                except Exception as exc:
-                    self.journal.finish_recovery_action(payment['ticket'], 'cancel', 'uncertain',
-                                                         getattr(exc, 'response', None), str(exc))
-                    raise
-                if self.apply_recovery_evidence(payment, self._late_sale_response):
+                if voucher is None:
+                    voucher = self.pos.last_voucher(timeout=15)
+                if self.confirmed_void(voucher, payment):
+                    self.resolve_recovery(payment, 'voided', voucher)
                     return
-            voucher = self.pos.last_voucher(timeout=15)
-            if self.apply_recovery_evidence(payment, voucher):
-                return
-            if self.release_idle_terminal(payment, voucher):
-                return
-            self.recovery_wait(f"Pago {payment['ticket']}: cancelación solicitada, pero falta confirmar "
-                               'el resultado de ese ticket. Otro comprobante no confirma ausencia de cobro.')
+            else:
+                if voucher is None:
+                    self.cancel_pending_sale(ticket)
+                    if self.apply_recovery_evidence(payment, self._late_sale_response):
+                        return
+                    voucher = self.pos.last_voucher(timeout=15)
+                if self.apply_recovery_evidence(payment, voucher):
+                    return
+            self.log(f'Pago {ticket} pendiente de conciliación; el POS aún no confirma el resultado.')
         except Exception as exc:
-            self.recovery_wait(f'Recuperación automática sin confirmar: {exc}')
+            self.log(f'Recuperación automática sin confirmar: {exc}')
             self.disconnect(reason=str(exc))
         finally:
-            try:
-                pending = self.journal.pending()
-            except sqlite3.Error:
-                pending = {'ticket': 'registro inaccesible', 'state': 'uncertain'}
+            self._recovery_ticket = None
+            self._late_sale_response = None
             with self.lock:
-                self.blocked = pending
-                self.busy = False
                 self.recovering = False
-            self.state()
+
+    def cancel_pending_sale(self, ticket):
+        if not self.journal.begin_recovery_action(ticket, 'cancel', {'Command': 116}):
+            return
+        self.log(f'Cancelando operación pendiente {ticket} indicada por el POS (Getnet 116).')
+        try:
+            response = self.pos.cancel_sale(timeout=15)
+            ok = (type(response.get('FunctionCode')) is int and response['FunctionCode'] == 116
+                  and type(response.get('ResponseCode')) is int and response['ResponseCode'] == 0)
+            self.journal.finish_recovery_action(ticket, 'cancel', 'confirmed' if ok else 'failed', response)
+        except Exception as exc:
+            self.journal.finish_recovery_action(ticket, 'cancel', 'uncertain',
+                                                 getattr(exc, 'response', None), str(exc))
+            raise
 
 
 def main():
@@ -566,7 +530,7 @@ def main():
     parser.add_argument('--journal', default=str(Path(__file__).with_name('pagos_getnet.sqlite3')))
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('history')
-    commands.add_parser('review', help='Listar resultados financieros inciertos liberados operativamente')
+    commands.add_parser('review', help='Listar pagos pendientes de conciliación')
     resolve = commands.add_parser('resolve')
     resolve.add_argument('--ticket', required=True)
     resolve.add_argument('--outcome', choices=('not-paid', 'served-manually'), required=True)
@@ -579,9 +543,12 @@ def main():
     else:
         with journal.connect() as db:
             db.row_factory = sqlite3.Row
-            query = ("SELECT * FROM payments WHERE state='unresolved_released' ORDER BY created"
-                     if args.command == 'review' else 'SELECT * FROM payments ORDER BY created DESC LIMIT 50')
-            for row in db.execute(query):
+            if args.command == 'review':
+                rows = db.execute('SELECT * FROM payments WHERE state IN (?,?,?,?,?,?) ORDER BY created',
+                                  REVIEW_STATES)
+            else:
+                rows = db.execute('SELECT * FROM payments ORDER BY created DESC LIMIT 50')
+            for row in rows:
                 print(json.dumps(dict(row), ensure_ascii=False))
 
 

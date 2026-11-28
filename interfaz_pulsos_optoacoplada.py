@@ -18,7 +18,6 @@ SERIAL_PORT = '/dev/ttyACM0'
 BAUD_RATE = 115200
 SALE_TIMEOUT = 120
 AUTO_RECOVERY = True
-RECOVERY_INTERVAL = 30
 PRINT_ON_POS = False
 PAYMENT_JOURNAL = Path(__file__).with_name('pagos_getnet.sqlite3')
 
@@ -106,7 +105,7 @@ class App(tk.Tk):
             SERIAL_PORT, BAUD_RATE, PAYMENT_JOURNAL, self.deliver_product,
             on_selected=lambda channel: self.toggle_gpio(self.outs[channel - 1]),
             events=self.ui_events, sale_timeout=SALE_TIMEOUT, print_on_pos=PRINT_ON_POS,
-            auto_recovery=AUTO_RECOVERY, recovery_interval=RECOVERY_INTERVAL,
+            auto_recovery=AUTO_RECOVERY,
         )
         self.deshabilitar_botones()
         self.controller.start()
@@ -291,7 +290,7 @@ class App(tk.Tk):
     def test_venta(self):
         # Venta real de $500 y un pulso al aprobar; comparte bloqueo y registro.
         if not self.controller.submit_sale(1, 500, 1):
-            self.log("POS no disponible: hay una operación en curso o pendiente de revisión.")
+            self.log("POS no disponible: desconectado u ocupado.")
 
     def test_channel(self, channel):
         self.toggle_gpio(self.outs[channel - 1])
@@ -421,14 +420,14 @@ class App(tk.Tk):
             self.pos_status.set("Recuperando pago pendiente: cancelando o anulando automáticamente…")
         elif busy:
             self.pos_status.set("POS ocupado: esperando resultado o entregando pulsos…")
-        elif blocked:
-            self.pos_status.set(f"Revisar pago {blocked['ticket']} (${blocked.get('amount', '?')}). "
-                                "Consultar último comprobante; nuevas ventas bloqueadas.")
-        elif connected:
-            self.pos_status.set("POS Getnet conectado. Selecciona una entrada.")
-        else:
+        elif not connected:
             self.pos_status.set("POS desconectado. Reconectando automáticamente…")
-        if connected and not busy and not blocked:
+        elif blocked:
+            self.pos_status.set(f"POS conectado. Selecciona una entrada. "
+                                f"Pago {blocked['ticket']} pendiente de revisión.")
+        else:
+            self.pos_status.set("POS Getnet conectado. Selecciona una entrada.")
+        if connected and not busy:
             self.habilitar_botones()
         else:
             self.deshabilitar_botones()

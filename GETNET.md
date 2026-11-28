@@ -26,7 +26,7 @@ Sustituye el puerto del ejemplo por el real. La respuesta de conexión esperada 
 - Se bloquean las demás selecciones y comandos mientras hay una operación. Se mantiene la señal de selección del canal que usaba la aplicación anterior.
 - Se genera un ticket único de 10 caracteres y se guarda el intento antes de enviar `POS.sale()`, comando Getnet 100.
 - Los mensajes de recepción y progreso se muestran en el log y no entregan pulsos.
-- Una respuesta final de venta con `FunctionCode: 100` y `ResponseCode: 0`, validada contra el monto y el ticket disponibles, produce la señal de salida del canal y los pulsos configurados en GPIO16. Se registra la entrega y se habilita otra selección.
+- Una respuesta final de venta con `FunctionCode: 100` y `ResponseCode: 0` debe confirmar el monto y el ticket enviados. La aprobación produce la señal de salida del canal y los pulsos configurados en GPIO16. Se registra la entrega y se habilita otra selección.
 - Una respuesta final rechazada/cancelada no produce pulsos en GPIO16 y vuelve a habilitar las entradas.
 
 La selección, el canal de entrega y la cantidad de pulsos permanecen asociados al mismo intento. La espera de respuesta final se configura con `SALE_TIMEOUT` (120 segundos por defecto); la librería también aplica su timeout de confirmación de recepción. `PRINT_ON_POS = False` evita imprimir la venta en el terminal; cámbialo si necesitas esa impresión.
@@ -57,28 +57,21 @@ Se reemplazó **Carga llaves** por **Último comprobante**: la librería recibid
 
 ## Resultado incierto o entrega interrumpida
 
-Un timeout o una desconexión durante el cobro no permite saber si hubo pago. La app reconecta el puerto y, con `AUTO_RECOVERY = True` (predeterminado), **intenta cancelar o anular automáticamente el intento**, sin repetir la venta ni entregar pulsos. Mientras confirma el resultado mantiene bloqueadas las entradas.
+Un timeout o una desconexión durante el cobro deja el intento en revisión. Al reconectar, las entradas vuelven a estar disponibles. Cada nueva selección envía una solicitud de venta con su propio ticket. El registro conserva los intentos anteriores y la app solo entrega pulsos cuando el POS confirma la aprobación, el monto y el ticket de la nueva venta.
 
-La recuperación funciona también para intentos pendientes recuperados después de reiniciar:
+Con `AUTO_RECOVERY = True` (predeterminado), la recuperación comienza cuando el POS rechaza una solicitud de venta e indica que hay una transacción sin consolidar. La app busca el ticket señalado por el terminal. Si el POS indica un `OperationId`, la app comprueba que coincide con el último comprobante para identificar el ticket.
 
-1. Tras conectar, se envía Getnet 116 para cancelar la operación pendiente. Se capturan respuestas finales tardías y se consulta el último comprobante.
-2. Si se confirma el rechazo/cancelación de una venta con el mismo ticket, se registra el resultado y se habilita otra selección.
-3. Si aparece una venta aprobada con el mismo ticket y monto, se solicita su anulación mediante Getnet 102 y su `OperationId`. Solo la confirmación de anulación habilita otra selección. No se envían pulsos para ese pago.
-4. Si no hay confirmación, se vuelve a consultar a intervalos de `RECOVERY_INTERVAL` (30 segundos por defecto). Cada comando de cancelación o anulación se registra antes de enviarse; no se reenvía automáticamente después de un timeout o reinicio. Una anulación sin respuesta puede confirmarse después con un comprobante 102 que coincida en ticket y monto.
+- Para un ticket registrado y pendiente, la app puede solicitar la cancelación con Getnet 116. El resultado se verifica con la respuesta final de ese ticket o el último comprobante.
+- Si el POS confirma que cobró ese ticket por el monto registrado, la app solicita la anulación Getnet 102 con su `OperationId`.
+- Un ACK 116, un comprobante de otro ticket o una respuesta de «No hay venta en curso» dejan el resultado financiero en revisión. La siguiente selección sigue disponible cuando el POS está conectado y libre.
 
-Un ACK de cancelación 116, un polling exitoso o un comprobante de otro ticket no demuestran que el intento original no se cobró. En esos casos se mantiene pendiente y se necesita la revisión que se describe abajo. La rutina no utiliza coincidencias solo por monto ni anula operaciones de otro ticket. La comunicación y la respuesta real de 116/102 deben validarse en el firmware del terminal: podrían exigir interacción en el POS o rechazar la anulación.
+La app registra cada comando de recuperación antes de enviarlo. Una respuesta perdida deja el comando en revisión para evitar repetirlo tras un reinicio. Durante la recuperación se mantienen ocupadas las entradas. Al terminar, una nueva pulsación puede iniciar otra venta. Los pagos con entrega interrumpida requieren revisión manual de la máquina para establecer cuántos pulsos se entregaron.
 
-Para mantener la disponibilidad de la expendedora existe una excepción operativa: si Getnet responde a 116 con código 999 y **“No hay venta en curso”**, y el último comprobante coincide con una venta anterior **completada** del registro local, se retira el bloqueo operativo. Se verifican ticket, puerto, terminal, operación, autorización, fecha contable y monto de esa venta anterior. No basta un ticket desconocido, un código 999 genérico o una coincidencia de monto.
-
-El intento queda en estado `unresolved_released`: **no está confirmado como impago ni anulado**, no entrega pulsos y requiere conciliación financiera posterior. La conexión se vuelve a abrir antes de permitir nuevas selecciones. Esta política prioriza la disponibilidad del equipo y permite que exista un cobro sin resolver; el registro no se borra ni se marca falsamente como cancelación confirmada. Para listar todos esos casos:
+Para listar los pagos pendientes de conciliación:
 
 ```bash
 .venv/bin/python getnet_payments.py review
 ```
-
-Después de verificar el resultado real, se pueden conciliar con `resolve` igual que los demás intentos. No se anula el comprobante anterior, que corresponde a un cliente ya atendido.
-
-También conserva el bloqueo si el pago fue aprobado pero falló la entrega de pulsos o se cortó la energía antes de registrar su finalización. No hay un sensor que confirme la cantidad físicamente entregada después de un corte: revisa la máquina antes de repetir o completar la entrega.
 
 El registro está en `pagos_getnet.sqlite3`, junto a `getnet_payments.py`. No es el archivo `.getnet-tests.sqlite3` de las pruebas CLI de la librería. Para revisar la operación:
 
@@ -112,7 +105,7 @@ Si confirmaste el pago y el cliente ya recibió el servicio completo manualmente
   --note "Pago confirmado, operación ..., autorización ..., servicio completado ..."
 ```
 
-Sustituye `TICKET_REAL` y la nota por los datos verificados. La resolución solo actualiza el registro; no cobra, devuelve dinero ni envía pulsos. Un pago registrado como aprobado o con entrega interrumpida no admite `not-paid`. Luego reinicia la aplicación. No borres el registro ni uses `getnet_serial.demo resolve` para desbloquear la app: ese comando actúa sobre otro registro.
+Sustituye `TICKET_REAL` y la nota por los datos verificados. La resolución actualiza el registro local. Para pagos aprobados con entrega interrumpida, usa `served-manually` una vez confirmado el servicio. Luego reinicia la aplicación.
 
 ## Validación antes de cambiar el equipo en servicio
 

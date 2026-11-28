@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 import threading
 import time
 
-from .protocol import JSONStream, ProtocolError, sign_message, unwrap
+from .protocol import JSONStream, ProtocolError, sign_message, unconsolidated_sale, unwrap
 from .tickets import new_ticket
 
 
@@ -19,6 +19,10 @@ class UncertainResult(RuntimeError):
     def __init__(self, message, *, response=None):
         super().__init__(message)
         self.response = response
+
+
+class SaleBlocked(UncertainResult):
+    """The POS refused a new sale because an earlier sale needs attention."""
 
 
 class POS:
@@ -109,6 +113,8 @@ class POS:
                     # Callbacks must be quick and must not send another command.
                     self.on_message(message)
                     code = message.get("FunctionCode")
+                    if command == 100 and unconsolidated_sale(message):
+                        raise SaleBlocked(str(message["ResponseMessage"]), response=message)
                     if code == 0 and "ResponseCode" in message:
                         # Observed firmware error: code=0, response=0, text=
                         # "Error durante el procesamiento". This is not approval
@@ -151,6 +157,8 @@ class POS:
                 chunk = self.transport.read(max(1, min(getattr(self.transport, "in_waiting", 0), 65536)))
                 if chunk:
                     self._messages.extend(self._stream.feed(chunk))
+        except SaleBlocked:
+            raise
         except Exception as exc:
             if sent:
                 self.needs_reconciliation = True

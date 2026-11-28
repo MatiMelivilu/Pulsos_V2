@@ -233,7 +233,7 @@ class PaymentTests(unittest.TestCase):
             controller.sell(4, 4000, 9)
         restarted = self.controller()
         restarted.connected = True
-        self.assertFalse(restarted.submit_sale(2, 2000, 2))
+        self.assertTrue(restarted.ready())
         self.assertEqual(self.payment_state(), 'uncertain')
         self.assertEqual(len(wire.writes), 1)
         self.assertEqual(self.delivered, [])
@@ -248,7 +248,7 @@ class PaymentTests(unittest.TestCase):
         self.assertEqual(self.payment_state(), 'uncertain')
         self.assertEqual(self.delivered, [])
 
-    def test_approval_is_persisted_before_delivery_and_failure_blocks_restart(self):
+    def test_approval_is_persisted_before_delivery_and_failure_requires_review(self):
         controller, wire = self.attached()
 
         def failed_delivery(channel, pulses):
@@ -258,9 +258,11 @@ class PaymentTests(unittest.TestCase):
         controller.deliver = failed_delivery
         controller.sell(2, 2000, 4)
         self.assertEqual(self.payment_state(), 'pulses_failed')
-        self.assertTrue(self.controller().blocked)
+        restarted = self.controller()
+        restarted.connected = True
+        self.assertTrue(restarted.ready())
         with self.assertRaises(ValueError):
-            controller.journal.resolve(controller.blocked['ticket'], 'not-paid', 'sin pago')
+            controller.journal.resolve(restarted.blocked['ticket'], 'not-paid', 'sin pago')
 
     def test_two_threads_cannot_queue_two_sales_or_another_pos_operation(self):
         entered, release = threading.Event(), threading.Event()
@@ -317,7 +319,7 @@ class PaymentTests(unittest.TestCase):
         self.assertTrue(controller.submit_sale(4, 4000, 9))
         self.wait_for(lambda: len(wires) >= 2 and controller.connected and not controller.busy)
         self.assertTrue(controller.blocked)
-        self.assertFalse(controller.submit_sale(4, 4000, 9))
+        self.assertTrue(controller.ready())
         self.assertEqual(sum(item['Command'] == 100 for wire in wires for item in wire.writes), 1)
         self.assertEqual(self.delivered, [])
         self.assertTrue(controller.submit_command('last'))
@@ -352,14 +354,14 @@ class PaymentTests(unittest.TestCase):
         controller.sell(2, 1000, 4)
         self.assertEqual(self.delivered, [(2, 4)])
 
-    def test_journal_cannot_reserve_another_payment_until_manual_resolution(self):
+    def test_journal_reserves_another_ticket_without_resolving_previous_payment(self):
         journal = PaymentJournal(self.path)
         ticket = journal.reserve('/dev/POS', 1, 1000, 3)
-        with self.assertRaises(RuntimeError):
-            PaymentJournal(self.path).reserve('/dev/POS', 2, 2000, 5)
+        other_ticket = PaymentJournal(self.path).reserve('/dev/POS', 2, 2000, 5)
+        self.assertNotEqual(ticket, other_ticket)
+        self.assertEqual(journal.pending()['ticket'], ticket)
         journal.resolve(ticket, 'not-paid', 'Confirmado en el terminal: operación cancelada')
-        self.assertIsNone(journal.pending())
-        self.assertNotEqual(ticket, journal.reserve('/dev/POS', 1, 1000, 3))
+        self.assertEqual(journal.pending()['ticket'], other_ticket)
 
     def test_poll_requires_connected_true_and_integer_response_code(self):
         self.assertTrue(PaymentController.poll_ok({'FunctionCode': 106, 'ResponseCode': 0, 'Connected': True}))

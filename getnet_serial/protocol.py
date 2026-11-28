@@ -4,12 +4,30 @@ import codecs
 import hashlib
 import hmac
 import json
+import re
 
 
 class ProtocolError(ValueError):
     def __init__(self, message, *, response=None):
         super().__init__(message)
         self.response = response
+
+
+def unconsolidated_sale(response):
+    """Identify an explicit sale refusal, including unassigned firmware errors."""
+    function = response.get("FunctionCode")
+    code = response.get("ResponseCode")
+    message = response.get("ResponseMessage")
+    return (type(function) is int and function in (0, 100)
+            and type(code) is int and (function == 0 or code != 0)
+            and isinstance(message, str)
+            and not re.search(
+                r"\bno (?:hay|existe) (?:una? |ninguna? )?(?:transacci[oó]n|venta|operaci[oó]n)\b",
+                message, re.IGNORECASE)
+            and bool(re.search(r"\b(?:transacci[oó]n|venta|operaci[oó]n)\b", message, re.IGNORECASE))
+            and bool(re.search(
+                r"\b(?:sin consolidar|por consolidar|no consolidad[ao]|no se ha consolidado|"
+                r"pendiente de (?:consolidar|consolidaci[oó]n))\b", message, re.IGNORECASE)))
 
 
 def compact_json(data):
